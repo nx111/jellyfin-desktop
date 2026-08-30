@@ -1,21 +1,23 @@
 //! Surface lifecycle + paint ops.
 //!
-//! All entry points run under the [`wl_state::lock()`] mutex. Each
+//! All entry points run under the runtime's `WlState` mutex. Each
 //! protocol-touching op calls `WlState::flush()` (or `conn.flush()`)
 //! before returning so commits land in compositor order matching the
 //! C++ original.
 
-use jfn_gpu_paint::DirtyRect;
+use jfn_gpu_paint::SharedTexture;
 use jfn_platform_abi::JfnRect;
-use std::os::fd::{AsFd, OwnedFd};
-use wayland_client::Proxy;
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
-use crate::gpu_paint_worker::WaylandGpuPaintWorker;
-use crate::shm_paint_worker::{ViewportState, WaylandShmPaintWorker};
-use crate::wl_state::{
-    PlatformSurface, WlState, create_dmabuf_buffer, create_shm_buffer, create_solid_color_buffer,
-    lock, size_in_tolerance,
-};
+use crate::layer::{LayerSurface, Present, PresentError, SurfaceRef, ViewportState};
+use crate::layer_actor::{LayerActor, LayerBackend};
+use crate::runtime::WlRuntime;
+use crate::wl_state::{PlatformSurface, WlState, size_in_tolerance};
+
+fn core(rt: &WlRuntime) -> Option<parking_lot::MutexGuard<'_, WlState>> {
+    rt.try_core().map(parking_lot::Mutex::lock)
+}
 
 // =====================================================================
 // Lifetime helpers
@@ -41,18 +43,21 @@ unsafe fn surface_mut<'a>(p: *mut PlatformSurface) -> &'a mut PlatformSurface {
 // alloc / free / restack
 // =====================================================================
 
-pub(crate) fn alloc_surface() -> *mut PlatformSurface {
+pub(crate) fn alloc_surface(rt: &'static WlRuntime) -> *mut PlatformSurface {
+    // Take the lock before allocating: bailing out afterwards would leak the box.
+    let Some(mut st) = core(rt) else {
+        return std::ptr::null_mut();
+    };
     let ptr = new_boxed();
-    let mut st = lock();
     // SAFETY: ptr is freshly heap-allocated; no aliases yet.
     let s = unsafe { surface_mut(ptr) };
 
     let surface = st.compositor.create_surface(&st.qh, ());
 
     // No input region on subsurface — keystrokes/clicks go to parent only.
-    let empty = st.compositor.create_region(&st.qh, ());
-    surface.set_input_region(Some(&empty));
-    empty.destroy();
+    if let Some(empty) = st.empty_region() {
+        surface.set_input_region(Some(empty.wl_region()));
+    }
 
     let viewport = st
         .viewporter
@@ -62,46 +67,43 @@ pub(crate) fn alloc_surface() -> *mut PlatformSurface {
     surface.commit();
     st.flush();
 
-    s.surface = Some(surface);
-    s.viewport = viewport;
+    s.layer_actor = Some(build_actor(rt, &st, &surface, &viewport, s.visible));
+    s.surface = Some(SurfaceRef::new(surface, viewport));
     crate::wl_state::parent_layer(&mut st, ptr);
 
     crate::scene::dispatch(
+        rt,
         &mut st,
         crate::scene::SceneEvent::LayerAdded(crate::scene::LayerId(ptr as usize)),
     );
     drop(st);
-    crate::root_window::request_present();
+    rt.root().request_present();
     ptr
 }
 
-pub(crate) fn free_surface(ptr: *mut PlatformSurface) {
+pub(crate) fn free_surface(rt: &'static WlRuntime, ptr: *mut PlatformSurface) {
     if ptr.is_null() {
         return;
     }
 
-    // Tear down the GPU paint worker outside the lock — Vulkan WSI swapchain
-    // destruction can roundtrip/dispatch Wayland events. Caller (CEF UI
-    // thread) owns this ptr exclusively; the worker field can be safely taken
-    // via a raw deref before grabbing the lock.
+    // Shut the actor down before taking the lock: Vulkan WSI swapchain teardown
+    // dispatches Wayland events, which would deadlock against the held lock.
     {
         let s = unsafe { surface_mut(ptr) };
-        if let Some(worker) = s.gpu_paint_worker.take() {
-            worker.shutdown();
-        }
-        if let Some(worker) = s.shm_paint_worker.take() {
-            worker.shutdown();
+        if let Some(actor) = s.layer_actor.take() {
+            actor.shutdown();
         }
     }
 
     {
-        let mut st = lock();
+        let Some(mut st) = core(rt) else { return };
         // Drop from stack if still present.
         st.stack.retain(|p| *p != ptr);
 
         // Update the scene before tearing down wl objects: dismissing a menu
         // anchored here requires this layer's surface to still be alive.
         crate::scene::dispatch(
+            rt,
             &mut st,
             crate::scene::SceneEvent::LayerRemoved(crate::scene::LayerId(ptr as usize)),
         );
@@ -109,29 +111,19 @@ pub(crate) fn free_surface(ptr: *mut PlatformSurface) {
         // SAFETY: stack drop above guarantees no aliases via stack;
         // caller (C++) guarantees no concurrent use of `ptr`.
         let s = unsafe { surface_mut(ptr) };
-        popup_destroy_locked(s);
-        if let Some(v) = s.viewport.take() {
-            v.destroy();
-        }
-        if let Some(b) = s.buffer.take() {
-            crate::wl_state::retire_buffer(b);
-        }
-        for entry in s.dmabuf_pool.drain(..) {
-            crate::wl_state::retire_buffer(entry.buf);
-        }
         if let Some(sub) = s.subsurface.take() {
             sub.destroy();
         }
-        if let Some(surf) = s.surface.take() {
-            surf.destroy();
+        if let Some(surface) = s.surface.take() {
+            surface.destroy();
         }
         st.flush();
     }
     unsafe { drop_boxed(ptr) };
 }
 
-pub(crate) fn restack(ordered: &[*mut PlatformSurface]) {
-    let mut st = lock();
+pub(crate) fn restack(rt: &'static WlRuntime, ordered: &[*mut PlatformSurface]) {
+    let Some(mut st) = core(rt) else { return };
     st.stack.clear();
     st.stack.extend_from_slice(ordered);
     let order: Vec<crate::scene::LayerId> = ordered
@@ -139,7 +131,7 @@ pub(crate) fn restack(ordered: &[*mut PlatformSurface]) {
         .filter(|p| !p.is_null())
         .map(|p| crate::scene::LayerId(*p as usize))
         .collect();
-    crate::scene::dispatch(&mut st, crate::scene::SceneEvent::Restack(order));
+    crate::scene::dispatch(rt, &mut st, crate::scene::SceneEvent::Restack(order));
 }
 
 // =====================================================================
@@ -147,6 +139,7 @@ pub(crate) fn restack(ordered: &[*mut PlatformSurface]) {
 // =====================================================================
 
 pub(crate) fn surface_set_visible(
+    rt: &'static WlRuntime,
     ptr: *mut PlatformSurface,
     visible: bool,
     bg_r: u8,
@@ -156,477 +149,165 @@ pub(crate) fn surface_set_visible(
     if ptr.is_null() {
         return;
     }
-    let st = lock();
+    let Some(st) = core(rt) else { return };
     let s = unsafe { surface_mut(ptr) };
     if s.visible == visible {
         return;
     }
     s.visible = visible;
-    let Some(surface) = s.surface.clone() else {
+    if s.surface.is_none() {
         return;
-    };
+    }
 
-    // Vulkan-WSI owns attach/commit on this surface — skip the placeholder
-    // and the null-attach. Notify the presenter worker without doing wgpu
-    // work on this callback.
-    if st.use_gpu_paint {
-        if let Some(worker) = s.gpu_paint_worker.as_ref() {
-            worker.set_visible(visible);
+    // Skip the placeholder in GPU mode: Vulkan-WSI owns this surface's buffers,
+    // so an shm placeholder would fight the swapchain.
+    let use_gpu_paint = st.use_gpu_paint;
+    if let Some(actor) = s.layer_actor.as_ref() {
+        actor.set_visible(visible);
+        if visible && !use_gpu_paint {
+            actor.request_placeholder(bg_r, bg_g, bg_b);
         }
-        return;
     }
-    if let Some(worker) = s.shm_paint_worker.as_ref() {
-        worker.set_visible(visible);
-        if !visible {
-            surface.attach(None, 0, 0);
-            surface.commit();
-            st.flush();
-            s.null_attached = true;
-        }
-        return;
-    }
-
-    if visible {
-        // Solid-color placeholder so the user sees the theme background
-        // before CEF's first paint lands.
-        if let Some(buf) = create_solid_color_buffer(&st, bg_r, bg_g, bg_b) {
-            if let Some(old) = s.buffer.take() {
-                crate::wl_state::retire_buffer(old);
-            }
-            s.placeholder = true;
-            if let Some(viewport) = s.viewport.as_ref() {
-                viewport.set_source(0.0, 0.0, 1.0, 1.0);
-            }
-            // Stretch the 1×1 placeholder to the authoritative window extent.
-            set_viewport_dest_locked(s);
-            buf.attach_to(&surface, 0, 0);
-            crate::wl_state::damage_all(&surface);
-            surface.commit();
-            st.flush();
-            s.buffer = Some(buf);
-            s.null_attached = false;
-        }
-    } else {
-        surface.attach(None, 0, 0);
-        surface.commit();
-        st.flush();
-        if let Some(b) = s.buffer.take() {
-            crate::wl_state::retire_buffer(b);
-        }
-        s.placeholder = false;
-        s.null_attached = true;
-    }
-    crate::root_window::request_present();
-}
-
-// =====================================================================
-// Popup
-// =====================================================================
-
-pub(crate) fn popup_show(ptr: *mut PlatformSurface, x: i32, y: i32, lw: i32, lh: i32) {
-    if ptr.is_null() {
-        return;
-    }
-    let st = lock();
-    let s = unsafe { surface_mut(ptr) };
-    popup_create_locked(s, &st);
-    s.popup_visible = true;
-    let Some(sub) = s.popup_subsurface.as_ref() else {
-        return;
-    };
-    sub.set_position(x, y);
-    if let Some(vp) = s.popup_viewport.as_ref()
-        && lw > 0
-        && lh > 0
-    {
-        vp.set_destination(lw, lh);
-    }
-    st.flush();
-}
-
-pub(crate) fn popup_hide(ptr: *mut PlatformSurface) {
-    if ptr.is_null() {
-        return;
-    }
-    let st = lock();
-    let s = unsafe { surface_mut(ptr) };
-    s.popup_visible = false;
-    popup_destroy_locked(s);
-    st.flush();
-}
-
-fn popup_create_locked(s: &mut PlatformSurface, st: &WlState) {
-    let Some(parent) = s.surface.as_ref() else {
-        return;
-    };
-    if s.popup_surface.is_some() {
-        return;
-    }
-    let surf = st.compositor.create_surface(&st.qh, ());
-    let sub = crate::wl_state::SyncSubsurface::create(&st.subcompositor, &surf, parent, &st.qh);
-    let empty = st.compositor.create_region(&st.qh, ());
-    surf.set_input_region(Some(&empty));
-    empty.destroy();
-    let vp = st
-        .viewporter
-        .as_ref()
-        .map(|v| v.get_viewport(&surf, &st.qh, ()));
-    s.popup_surface = Some(surf);
-    s.popup_subsurface = Some(sub);
-    s.popup_viewport = vp;
-}
-
-fn popup_destroy_locked(s: &mut PlatformSurface) {
-    if let Some(v) = s.popup_viewport.take() {
-        v.destroy();
-    }
-    if let Some(b) = s.popup_buffer.take() {
-        crate::wl_state::retire_buffer(b);
-    }
-    if let Some(sub) = s.popup_subsurface.take() {
-        sub.destroy();
-    }
-    if let Some(surf) = s.popup_surface.take() {
-        surf.destroy();
-    }
+    s.null_attached = !visible;
+    rt.root().request_present();
 }
 
 // =====================================================================
 // Present (dmabuf / software)
 // =====================================================================
 
-/// Frame info the caller unpacks from CefAcceleratedPaintInfo. Owns its
-/// dup'd dmabuf fd so it's closed on drop after the buffer is built —
-/// the compositor dups its own copy over the wire in `create_params.add`.
-pub struct JfnDmabufFrame {
-    pub fd: OwnedFd,
-    pub id: Option<(u64, u64)>,
-    pub stride: u32,
-    pub modifier: u64,
-    pub coded_w: i32,
-    pub coded_h: i32,
-    pub visible_w: i32,
-    pub visible_h: i32,
+/// Identity of the dmabuf behind a frame, for the buffer pool: CEF recycles a
+/// small set of buffers, so the same `(dev, ino)` means the same `wl_buffer`
+/// can be reattached instead of rebuilt. `None` disables pooling for the frame.
+pub(crate) fn dmabuf_pool_key(frame: &SharedTexture) -> Option<(u64, u64)> {
+    let plane = frame.planes().first()?;
+    nix::sys::stat::fstat(&plane.fd)
+        .ok()
+        .map(|st| (st.st_dev, st.st_ino))
 }
 
-pub(crate) fn surface_present(ptr: *mut PlatformSurface, frame: &JfnDmabufFrame) -> bool {
-    if ptr.is_null() {
-        return false;
-    }
-    let w = frame.coded_w;
-    let h = frame.coded_h;
-    let vw = frame.visible_w;
-    let vh = frame.visible_h;
+fn build_actor(
+    rt: &'static WlRuntime,
+    st: &WlState,
+    surface: &WlSurface,
+    viewport: &Option<WpViewport>,
+    visible: bool,
+) -> LayerActor {
+    let backend = match (st.use_gpu_paint, st.gpu) {
+        (true, Some(ctx)) => LayerBackend::Gpu(ctx),
+        _ => LayerBackend::Shm,
+    };
+    let (lw, lh, pw, ph) = extent_or(rt, 0, 0);
+    let layer = LayerSurface::new(st.conn.clone(), surface.clone(), viewport.clone());
+    LayerActor::new(
+        backend,
+        crate::layer_actor::LayerDeps {
+            rt,
+            qh: st.qh.clone(),
+            shm: st.shm.clone(),
+            dmabuf: st.dmabuf.clone(),
+        },
+        layer,
+        ViewportState { lw, lh, pw, ph },
+        visible,
+    )
+}
 
-    let st = lock();
+fn extent_or(rt: &WlRuntime, w: i32, h: i32) -> (i32, i32, i32, i32) {
+    rt.window().window_extent().map_or((w, h, w, h), |ext| {
+        (
+            ext.logical().w(),
+            ext.logical().h(),
+            ext.physical().w(),
+            ext.physical().h(),
+        )
+    })
+}
+
+pub(crate) fn surface_present(
+    rt: &'static WlRuntime,
+    ptr: *mut PlatformSurface,
+    frame: SharedTexture,
+) -> Result<Present, PresentError> {
+    if ptr.is_null() {
+        return Ok(Present::Skipped);
+    }
+    let (w, h) = (frame.coded().w, frame.coded().h);
+    let (vw, vh) = (frame.visible_rect().w, frame.visible_rect().h);
+
+    let Some(st) = core(rt) else {
+        return Ok(Present::Skipped);
+    };
     let s = unsafe { surface_mut(ptr) };
     if s.surface.is_none() || !s.visible || st.dmabuf.is_none() {
-        return false;
+        return Ok(Present::Skipped);
+    }
+    if !size_in_tolerance(rt, vw, vh) && !s.null_attached {
+        return Ok(Present::Skipped);
     }
 
-    if !size_in_tolerance(vw, vh) && !s.null_attached {
-        return false;
-    }
-
-    let Some(lease) = crate::wl_state::get_or_create_dmabuf(&st, s, frame) else {
-        return false;
-    };
-    prep_layer_present_locked(s, w, h, vw, vh);
-    match lease {
-        crate::wl_state::DmabufLease::OneShot(buf) => {
-            commit_layer_buffer_locked(s, &buf, w, h);
-            s.buffer = Some(buf);
-        }
-        crate::wl_state::DmabufLease::PooledFront => {
-            commit_layer_buffer_locked(s, &s.dmabuf_pool[0].buf, w, h);
-        }
-    }
-    st.flush();
-
-    // The layer commit cached its buffer; the owner applies it atomically.
-    crate::root_window::request_present();
-    true
-}
-
-fn queue_shm_present(
-    s: &mut PlatformSurface,
-    st: &WlState,
-    dirty: &[JfnRect],
-    pixels: &[u8],
-    w: i32,
-    h: i32,
-) -> bool {
-    let Some(surface) = s.surface.as_ref() else {
-        return false;
-    };
-    // One snapshot so logical and physical can't span two extent generations.
-    let Some(ext) = crate::window_state::window_extent() else {
-        return false;
-    };
-    let (lw, lh) = (ext.logical().w(), ext.logical().h());
-    let (pw, ph) = (ext.physical().w(), ext.physical().h());
-    s.buffer_w = w;
-    s.buffer_h = h;
-    s.placeholder = false;
     s.null_attached = false;
+    let (lw, lh, pw, ph) = extent_or(rt, w, h);
 
-    if s.shm_paint_worker.is_none() {
-        s.shm_paint_worker = Some(WaylandShmPaintWorker::new(
-            st.conn.clone(),
-            st.qh.clone(),
-            st.shm.clone(),
-            surface.clone(),
-            s.viewport.clone(),
-            ViewportState { lw, lh, pw, ph },
-            s.visible,
-        ));
-    }
-
-    let Some(worker) = s.shm_paint_worker.as_ref() else {
-        return false;
+    let Some(actor) = s.layer_actor.as_ref() else {
+        return Ok(Present::Skipped);
     };
-    worker.set_visible(s.visible);
-    worker.resize(lw, lh, pw, ph);
-    worker.submit_frame(pixels, w, h, dirty)
+    actor.set_visible(s.visible);
+    actor.resize(lw, lh, pw, ph);
+    actor.present_dmabuf(frame)
 }
 
 pub(crate) fn surface_present_software(
+    rt: &'static WlRuntime,
     ptr: *mut PlatformSurface,
     dirty: &[JfnRect],
     pixels: &[u8],
     w: i32,
     h: i32,
-) -> bool {
+) -> Result<Present, PresentError> {
     if ptr.is_null() || w <= 0 || h <= 0 {
-        return false;
+        return Err(PresentError::BadDimensions(w, h));
     }
 
-    let st = lock();
+    let Some(_st) = core(rt) else {
+        return Ok(Present::Skipped);
+    };
     let s = unsafe { surface_mut(ptr) };
     if s.surface.is_none() || !s.visible {
-        return false;
-    }
-    if !st.use_gpu_paint {
-        return queue_shm_present(s, &st, dirty, pixels, w, h);
+        return Ok(Present::Skipped);
     }
 
-    let Some(ctx) = st.gpu_ctx.clone() else {
-        tracing::error!("use_gpu_paint set but gpu_ctx missing");
-        return false;
-    };
-    let Some(surface) = s.surface.as_ref() else {
-        return false;
-    };
-    let raw_surface = surface.id().as_ptr() as *mut std::ffi::c_void;
-    let Some(surface_ptr) = std::ptr::NonNull::new(raw_surface) else {
-        return false;
-    };
-
-    s.buffer_w = w;
-    s.buffer_h = h;
-    set_viewport_for_buffer_locked(s, w, h);
-    let painter_size = crate::window_state::window_extent().map_or((w as u32, h as u32), |ext| {
-        (ext.physical().w() as u32, ext.physical().h() as u32)
-    });
-
-    if s.gpu_paint_worker.is_none() {
-        s.gpu_paint_worker = Some(WaylandGpuPaintWorker::new(
-            ctx,
-            st.display_ptr,
-            surface_ptr,
-            painter_size,
-            s.visible,
-        ));
-    }
-    let Some(worker) = s.gpu_paint_worker.as_ref() else {
-        return false;
-    };
-    worker.set_visible(s.visible);
-    worker.resize(painter_size);
-    let dirty = dirty
-        .iter()
-        .map(|r| DirtyRect {
-            x: r.x,
-            y: r.y,
-            w: r.w,
-            h: r.h,
-        })
-        .collect();
-    worker.submit_frame(pixels, w as u32, h as u32, dirty);
-    st.flush();
-    true
-}
-
-pub(crate) fn popup_present(ptr: *mut PlatformSurface, frame: &JfnDmabufFrame, lw: i32, lh: i32) {
-    if ptr.is_null() || lw <= 0 || lh <= 0 {
-        return;
-    }
-    let st = lock();
-    let s = unsafe { surface_mut(ptr) };
-    if s.popup_surface.is_none() || !s.popup_visible {
-        return;
-    }
-    let w = frame.coded_w;
-    let h = frame.coded_h;
-    let vw = if frame.visible_w > 0 {
-        frame.visible_w
-    } else {
-        w
-    };
-    let vh = if frame.visible_h > 0 {
-        frame.visible_h
-    } else {
-        h
-    };
-    let Some(buf) = create_dmabuf_buffer(&st, frame.fd.as_fd(), frame.stride, frame.modifier, w, h)
-    else {
-        return;
-    };
-    if let Some(old) = s.popup_buffer.take() {
-        crate::wl_state::retire_buffer(old);
-    }
-    if let Some(vp) = s.popup_viewport.as_ref() {
-        vp.set_source(0.0, 0.0, vw as f64, vh as f64);
-        vp.set_destination(lw, lh);
-    }
-    let Some(popup) = s.popup_surface.as_ref() else {
-        return;
-    };
-    buf.attach_to(popup, 0, 0);
-    popup.damage_buffer(0, 0, vw, vh);
-    // Commit parent first so subsurface state lands in the same frame.
-    if let Some(parent) = s.surface.as_ref() {
-        parent.commit();
-    }
-    popup.commit();
-    st.flush();
-    s.popup_buffer = Some(buf);
-    crate::root_window::request_present();
-}
-
-pub(crate) fn popup_present_software(
-    ptr: *mut PlatformSurface,
-    pixels: &[u8],
-    pw: i32,
-    ph: i32,
-    lw: i32,
-    lh: i32,
-) {
-    if ptr.is_null() || lw <= 0 || lh <= 0 {
-        return;
-    }
-    let st = lock();
-    let s = unsafe { surface_mut(ptr) };
-    if s.popup_surface.is_none() || !s.popup_visible {
-        return;
-    }
-    let Some(buf) = create_shm_buffer(&st, pixels, pw, ph) else {
-        return;
-    };
-    if let Some(old) = s.popup_buffer.take() {
-        crate::wl_state::retire_buffer(old);
-    }
-    if let Some(vp) = s.popup_viewport.as_ref() {
-        vp.set_source(0.0, 0.0, pw as f64, ph as f64);
-        vp.set_destination(lw, lh);
-    }
-    let Some(popup) = s.popup_surface.as_ref() else {
-        return;
-    };
-    buf.attach_to(popup, 0, 0);
-    popup.damage_buffer(0, 0, pw, ph);
-    if let Some(parent) = s.surface.as_ref() {
-        parent.commit();
-    }
-    popup.commit();
-    st.flush();
-    s.popup_buffer = Some(buf);
-    crate::root_window::request_present();
-}
-
-// =====================================================================
-// Internal helpers
-// =====================================================================
-
-fn prep_layer_present_locked(
-    s: &mut PlatformSurface,
-    coded_w: i32,
-    coded_h: i32,
-    vis_w: i32,
-    vis_h: i32,
-) {
-    if let Some(old) = s.buffer.take() {
-        crate::wl_state::retire_buffer(old);
-    }
-    s.buffer_w = coded_w;
-    s.buffer_h = coded_h;
-    s.placeholder = false;
     s.null_attached = false;
-    set_viewport_for_buffer_locked(s, vis_w, vis_h);
-}
+    let (lw, lh, pw, ph) = extent_or(rt, w, h);
 
-fn commit_layer_buffer_locked(
-    s: &PlatformSurface,
-    buf: &crate::wl_state::OwnedBuffer,
-    coded_w: i32,
-    coded_h: i32,
-) {
-    let Some(surface) = s.surface.as_ref() else {
-        return;
+    let Some(actor) = s.layer_actor.as_ref() else {
+        return Ok(Present::Skipped);
     };
-    buf.attach_to(surface, 0, 0);
-    surface.damage_buffer(0, 0, coded_w, coded_h);
-    surface.commit();
+    actor.set_visible(s.visible);
+    actor.resize(lw, lh, pw, ph);
+    actor.present_software(pixels, w, h, dirty)
 }
 
-fn set_viewport_dest_locked(s: &PlatformSurface) {
-    let Some(viewport) = s.viewport.as_ref() else {
-        return;
-    };
-    if let Some(size) = crate::window_state::window_logical_size() {
-        viewport.set_destination(size.w(), size.h());
-    }
-}
-
-fn set_viewport_for_buffer_locked(s: &PlatformSurface, vis_w: i32, vis_h: i32) {
-    if let Some(viewport) = s.viewport.as_ref()
-        && vis_w > 0
-        && vis_h > 0
-    {
-        viewport.set_source(0.0, 0.0, vis_w as f64, vis_h as f64);
-    }
-    set_viewport_dest_locked(s);
-}
-
-pub(crate) fn on_configure(fullscreen: bool) {
-    let Some(ext) = crate::window_state::window_extent() else {
+pub(crate) fn on_configure(rt: &'static WlRuntime, fullscreen: bool) {
+    let Some(ext) = rt.window().window_extent() else {
         return;
     };
     let (lw, lh) = (ext.logical().w(), ext.logical().h());
     let (pw, ph) = (ext.physical().w(), ext.physical().h());
 
-    let mut st = lock();
+    let Some(mut st) = core(rt) else { return };
 
     st.was_fullscreen = fullscreen;
 
-    crate::wl_state::ensure_root_locked(&mut st);
+    crate::wl_state::ensure_root_locked(rt, &mut st);
 
-    let use_gpu_paint = st.use_gpu_paint;
     for &p in &st.stack {
         if p.is_null() {
             continue;
         }
         let s = unsafe { surface_mut(p) };
-        if use_gpu_paint {
-            if let Some(worker) = s.gpu_paint_worker.as_ref() {
-                worker.resize((pw.max(1) as u32, ph.max(1) as u32));
-            }
-        } else if let Some(worker) = s.shm_paint_worker.as_ref() {
-            worker.resize(lw, lh, pw, ph);
-        }
-        set_viewport_dest_locked(s);
-        if let Some(surface) = s.surface.as_ref() {
-            surface.commit();
+        if let Some(actor) = s.layer_actor.as_ref() {
+            actor.resize(lw, lh, pw, ph);
         }
     }
 
